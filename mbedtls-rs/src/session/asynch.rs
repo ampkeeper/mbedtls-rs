@@ -15,6 +15,8 @@ use super::{
     check_saved_session_server_name, SavedSession, ServerName, SessionConfig, SessionState,
 };
 
+pub mod device;
+
 /// Re-export of the `embedded-io-async` crate so that users don't have to explicitly depend on it
 /// to use e.g. `write_all` or `read_exact`.
 pub mod io {
@@ -73,16 +75,20 @@ where
         stream: T,
         config: &SessionConfig<'a>,
     ) -> Result<Self, SessionError> {
-        Ok(Self {
+        Ok(Self::from_state(tls, stream, SessionState::new(config)?))
+    }
+
+    fn from_state(tls: TlsReference<'a>, stream: T, state: SessionState<'a>) -> Self {
+        Self {
             stream,
-            state: SessionState::new(config)?,
+            state,
             connected: false,
             eof: false,
             read_byte: None,
             write_byte: None,
             write_in_flight: false,
             _token: tls,
-        })
+        }
     }
 
     /// Get the TLS verification details

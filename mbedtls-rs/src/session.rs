@@ -498,6 +498,10 @@ struct SessionState<'a> {
 impl<'a> SessionState<'a> {
     /// Initialize the Session state using the given configuration
     fn new(conf: &SessionConfig<'a>) -> Result<Self, MbedtlsError> {
+        Self::new_with(conf, |_| {})
+    }
+
+    fn new_with(conf: &SessionConfig<'a>, configure: impl FnOnce(&mut mbedtls_ssl_config)) -> Result<Self, MbedtlsError> {
         if let Some(ciphersuites) = conf.ciphersuites() {
             if ciphersuites.is_empty() || ciphersuites.contains(&0) {
                 return Err(MbedtlsError::new(MBEDTLS_ERR_SSL_BAD_INPUT_DATA));
@@ -597,6 +601,7 @@ impl<'a> SessionState<'a> {
 
         let mut ssl_context = MBox::new().ok_or(MbedtlsError::new(MBEDTLS_ERR_SSL_ALLOC_FAILED))?;
 
+        configure(&mut ssl_config);
         merr!(unsafe { mbedtls_ssl_setup(&mut *ssl_context, &*ssl_config) })?;
 
         if let SessionConfig::Client(conf) = conf {
