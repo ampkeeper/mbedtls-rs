@@ -463,6 +463,70 @@ impl SoftFallback {
     }
 }
 
+/// Lets the ECDHE-RSA client handshake give way during its two ECDH
+/// calculations, as Mbed TLS already does for ECDHE-ECDSA.
+///
+/// Mbed TLS enables its restart state for a TLS 1.2 client only when the
+/// server chose an ECDHE-ECDSA suite. Everything behind that switch is shared
+/// by both suites: the server key exchange is only re-entered after an
+/// in-progress ECDSA check, and an RSA check always runs in one go.
+///
+/// The changed line is only compiled with `MBEDTLS_ECP_RESTARTABLE` and the
+/// ECDHE-ECDSA key exchange (`MBEDTLS_SSL_ECP_RESTARTABLE_ENABLED`). So it
+/// has no effect on the prebuilt libraries, which don't have the former, nor
+/// in a build with ECDHE-RSA as its only key exchange.
+///
+/// The library builds a changed copy of the one source file, so the
+/// Espressif submodule stays untouched. The build fails if the expected text
+/// is missing, rather than silently losing the change.
+struct RestartableEcdheRsa;
+
+impl RestartableEcdheRsa {
+    const SOURCE: &'static str = "ssl_tls12_client.c";
+    const ORIGINAL: &'static str = "    if (suite_info->key_exchange == MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA &&\n        \
+         ssl->tls_version == MBEDTLS_SSL_VERSION_TLS1_2) {\n        \
+         ssl->handshake->ecrs_enabled = 1;\n";
+    const CHANGED: &'static str = "    if ((suite_info->key_exchange == MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA ||\n         \
+         suite_info->key_exchange == MBEDTLS_KEY_EXCHANGE_ECDHE_RSA) &&\n        \
+         ssl->tls_version == MBEDTLS_SSL_VERSION_TLS1_2) {\n        \
+         ssl->handshake->ecrs_enabled = 1;\n";
+
+    /// Writes the changed source to `dir`, and returns the CMake snippet that
+    /// builds it in place of the original. See [`SoftFallback::cmake_snippet`]
+    /// for why the edit is deferred.
+    fn cmake_snippet(mbedtls_path: &Path, dir: &Path) -> Result<String> {
+        let original = mbedtls_path.join("library").join(Self::SOURCE);
+        let source = std::fs::read_to_string(&original)?.replace("\r\n", "\n");
+        if source.matches(Self::ORIGINAL).count() != 1 {
+            anyhow::bail!(
+                "{} no longer has the expected restart condition; review RestartableEcdheRsa",
+                original.display()
+            );
+        }
+
+        std::fs::create_dir_all(dir)?;
+        let changed = dir.join(Self::SOURCE);
+        std::fs::write(&changed, source.replace(Self::ORIGINAL, Self::CHANGED))?;
+
+        Ok(format!(
+            "function(mbedtls_rs_sys_restartable_ecdhe_rsa)\n  \
+             set(TLS \"${{MBEDTLS_TARGET_PREFIX}}mbedtls\")\n  \
+             get_target_property(SOURCES \"${{TLS}}\" SOURCES)\n  \
+             list(FIND SOURCES \"{source}\" INDEX)\n  \
+             if(INDEX EQUAL -1)\n    \
+             message(FATAL_ERROR \"mbedtls-rs-sys: no {source} in `${{TLS}}` to replace\")\n  \
+             endif()\n  \
+             list(REMOVE_AT SOURCES ${{INDEX}})\n  \
+             set_target_properties(\"${{TLS}}\" PROPERTIES SOURCES \"${{SOURCES}}\")\n  \
+             target_sources(\"${{TLS}}\" PRIVATE \"{changed}\")\n\
+             endfunction()\n\
+             cmake_language(DEFER CALL mbedtls_rs_sys_restartable_ecdhe_rsa)\n",
+            source = Self::SOURCE,
+            changed = changed.display().to_string().replace('\\', "/"),
+        ))
+    }
+}
+
 /// Compilation artifacts.
 ///
 /// Returned by [`MbedtlsBuilder::compile`].
@@ -745,7 +809,8 @@ impl MbedtlsBuilder {
         let soft_fallback_cmake_path = out_path.join(SOFT_FALLBACK_CMAKE);
         std::fs::write(
             &soft_fallback_cmake_path,
-            SoftFallback::cmake_snippet(self.hooks, &mbedtls_path, &out_path.join("soft"))?,
+            SoftFallback::cmake_snippet(self.hooks, &mbedtls_path, &out_path.join("soft"))?
+                + &RestartableEcdheRsa::cmake_snippet(&mbedtls_path, &out_path.join("changed"))?,
         )?;
         std::fs::write(
             target_include_dir.join(SOFT_FALLBACK_HEADER),

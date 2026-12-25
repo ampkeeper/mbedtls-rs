@@ -90,7 +90,7 @@ impl Write for Socket<'_> {
                     check_hello(data);
                 }
             }
-            23 => assert!(matches!(self.case, "setup" | "renewed" | "pinned")),
+            23 => assert!(matches!(self.case, "setup" | "renewed" | "issued" | "pinned")),
             _ => {}
         }
         std::io::Write::write_all(&mut self.tcp, data).map_err(|_| ErrorKind::Other)?;
@@ -123,12 +123,14 @@ fn check_hello(record: &[u8]) {
 
 // The socket blocks in these host tests. Pending means a cooperative ECC
 // yield or the deliberate pause before Finished.
-fn run<F: Future>(future: F) -> F::Output {
+fn run<F: Future>(future: F) -> F::Output { run_counted(future).0 }
+
+fn run_counted<F: Future>(future: F) -> (F::Output, usize) {
     let mut future = core::pin::pin!(future);
     let mut context = Context::from_waker(Waker::noop());
-    for _ in 0..100_000 {
+    for pauses in 0..100_000 {
         if let core::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
+            return (value, pauses);
         }
     }
     panic!("unexpected pending handshake");
@@ -155,10 +157,13 @@ fn openssl_device_handshakes() {
     let rng = rand::rngs::StdRng::from_rng(&mut rand::rng());
     let tls = crate::Tls::new(Box::leak(Box::new(rng))).unwrap();
     for algorithm in ["rsa", "ec"] {
+        let cancelled_calculations = if cfg!(feature = "ecp-restartable") { 4 } else { 0 };
         let mut server = Command::new("python3")
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src/session/asynch/device/server.py"))
             .arg(algorithm).arg(std::env::current_exe().unwrap().parent().unwrap())
-            .args(["setup", "wrong", "same-name", "no-cert", "renewed", "cancel", "timeout", "pinned", "resume", "skipped", "skipped", "same-name"])
+            .args(["setup", "wrong", "same-name", "no-cert", "renewed", "issued"])
+            .args(core::iter::repeat_n("cancel-ecc", cancelled_calculations))
+            .args(["cancel", "timeout", "pinned", "resume", "skipped", "skipped", "same-name"])
             .stdout(Stdio::piped()).spawn().unwrap();
         let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
         let pin = fingerprint(&lines.next().unwrap().unwrap());
@@ -191,8 +196,36 @@ fn openssl_device_handshakes() {
             assert_eq!(LIVE.load(Relaxed), baseline);
         }
         assert_eq!(run(Stream::connect(tls.reference(), &mut socket("no-cert"), pin)).err(), Some(Error::Handshake));
-        run(request(&mut run(Stream::connect(tls.reference(), &mut socket("renewed"), pin)).unwrap(), b"GET / HTTP/1.0\r\n\r\n"));
+        let mut renewed = socket("renewed");
+        let (stream, pauses) = run_counted(Stream::connect(tls.reference(), &mut renewed, pin));
+        std::println!("{algorithm} handshake pauses: {pauses}");
+        // Two ECDH calculations, plus two signature checks for ECDSA.
+        #[cfg(feature = "ecp-restartable")]
+        assert!(pauses > 50, "{algorithm} must give way during its calculations");
+        run(request(&mut stream.unwrap(), b"GET / HTTP/1.0\r\n\r\n"));
+        drop(renewed);
         assert_eq!(LIVE.load(Relaxed), baseline);
+        let mut issued = socket("issued");
+        let (stream, issued_pauses) = run_counted(Stream::connect(tls.reference(), &mut issued, pin));
+        std::println!("{algorithm} handshake pauses with a separate issuer: {issued_pauses}");
+        #[cfg(feature = "ecp-restartable")]
+        assert!(issued_pauses > pauses, "{algorithm} must also give way while checking the issuer's signature");
+        run(request(&mut stream.unwrap(), b"GET / HTTP/1.0\r\n\r\n"));
+        drop(issued);
+        assert_eq!(LIVE.load(Relaxed), baseline);
+        // Every pause is inside a calculation here, because the socket blocks.
+        for step in 0..cancelled_calculations {
+            let mut cancelled = socket("cancel-ecc");
+            let mut pending = Box::pin(Stream::connect(tls.reference(), &mut cancelled, pin));
+            let mut context = Context::from_waker(Waker::noop());
+            for _ in 0..=step * pauses / cancelled_calculations {
+                assert!(pending.as_mut().poll(&mut context).is_pending());
+            }
+            assert!(LIVE.load(Relaxed) > baseline);
+            drop(pending);
+            cancelled.tcp.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(LIVE.load(Relaxed), baseline, "{algorithm} cancelled at step {step}");
+        }
         let mut cancelled = socket("cancel");
         let mut pending = Box::pin(Stream::connect(tls.reference(), &mut cancelled, pin));
         let mut context = Context::from_waker(Waker::noop());

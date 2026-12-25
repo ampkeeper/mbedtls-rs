@@ -12,10 +12,10 @@ def openssl(*args):
     return subprocess.check_output(["openssl", *args], stderr=subprocess.PIPE)
 
 
-def certificate(name, key, address):
+def certificate(name, key, address, issuer=()):
     openssl("req", "-new", "-x509", "-sha256", "-days", "1", "-key", key,
             "-subj", "/CN=" + address, "-addext", "subjectAltName=IP:" + address,
-            "-out", name)
+            "-out", name, *issuer)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(name, key)
@@ -64,14 +64,14 @@ def serve(listener, context, case):
         try:
             connection = context.wrap_socket(client, server_side=True)
         except (ssl.SSLError, ConnectionResetError):
-            assert case in ("wrong", "same-name", "cancel", "timeout"), case
+            assert case in ("wrong", "same-name", "cancel", "cancel-ecc", "timeout"), case
             return
         with connection:
-            assert case not in ("wrong", "same-name"), case
+            assert case not in ("wrong", "same-name", "cancel-ecc"), case
             assert connection.session_reused == (case == "resume"), case
             assert connection.cipher()[0] in (
                 "ECDHE-RSA-AES256-GCM-SHA384", "ECDHE-ECDSA-AES256-GCM-SHA384")
-            if case in ("setup", "renewed", "pinned"):
+            if case in ("setup", "renewed", "issued", "pinned"):
                 request = connection.recv(1024)
                 assert request == (b"GET /info HTTP/1.1\r\nHost: meter.local\r\nAccept-Encoding: identity\r\n"
                                    b"Cache-Control: no-cache\r\nConnection: close\r\n\r\n" if case == "setup"
@@ -100,7 +100,17 @@ with tempfile.TemporaryDirectory(dir=directory) as work:
     original = key("original.key")
     replacement = key("other.key")
     normal = certificate(work + "/cert", original, "127.0.0.1")
+    # The same device key, certified by a separate P-256 issuer.
+    openssl("req", "-new", "-x509", "-sha256", "-days", "1", "-subj", "/CN=issuer",
+            "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "-keyout", work + "/issuer.key", "-out", work + "/issuer")
+    issued = certificate(work + "/issued", original, "127.0.0.1",
+                         ("-CA", work + "/issuer", "-CAkey", work + "/issuer.key"))
+    with open(work + "/issued", "a") as chain, open(work + "/issuer") as issuer:
+        chain.write(issuer.read())
+    issued.load_cert_chain(work + "/issued", original)
     contexts = {
+        "issued": issued,
         "renewed": certificate(work + "/renewed", original, "127.0.0.2"),
         "same-name": certificate(work + "/same", replacement, "127.0.0.1"),
         "wrong": certificate(work + "/wrong", replacement, "127.0.0.2"),
