@@ -57,6 +57,9 @@ impl<'a, 'socket, T: Read + Write> Stream<'a, 'socket, T, Pinned> {
         let (session, _) = handshake(tls, socket, Some(pin)).await?;
         Ok(Self { session, mode: PhantomData })
     }
+
+    /// Inspect the underlying transport without consuming the pinned session.
+    pub fn transport(&self) -> &T { self.session.stream }
 }
 
 impl<'a, 'socket, T: Read + Write> Stream<'a, 'socket, T, Setup> {

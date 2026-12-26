@@ -249,6 +249,7 @@ fn openssl_device_handshakes() {
         // without a fresh callback, including after a previous match.
         let mut pinned_socket = socket("pinned");
         let mut pinned = run(Stream::connect(tls.reference(), &mut pinned_socket, pin)).unwrap();
+        assert_eq!(pinned.transport().tcp.peer_addr().unwrap().port(), port);
         run(request(&mut pinned, b"GET / HTTP/1.0\r\n\r\n"));
         let saved = pinned.session.save().unwrap();
         run(pinned.session.close()).unwrap();
