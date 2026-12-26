@@ -164,8 +164,9 @@ embassy-time = ["mbedtls-rs-sys/embassy-time"]
 # under `--no-default-features` (a coherent minimal EC TLS 1.2/1.3 stack: the SSL
 # engine, X.509 + PK + PEM parse, ECDHE-ECDSA over P-256, AES-GCM, SHA-256, HKDF,
 # CTR-DRBG + entropy). Consumer-selected bundles/leaves are unioned on top.
+# `tls-server` isn't part of the floor: a `SessionConfig::Server` session needs it.
 mbedtls-rs-sys = { workspace = true, default-features = false, features = [
-    "tls-engine", "tls-core", "tls-client", "tls-server",
+    "tls-engine", "tls-core", "tls-client",
     "tls-proto-tls12", "tls-proto-tls13",
     "kex-ecdhe-ecdsa",
     "alg-sha256", "alg-aes", "alg-gcm", "alg-hkdf",
